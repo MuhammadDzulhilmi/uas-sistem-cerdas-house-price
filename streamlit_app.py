@@ -1,35 +1,79 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-import joblib
+from sklearn.model_selection import train_test_split
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 st.set_page_config(page_title="Sistem Prediksi Harga Rumah - UAS", page_icon="🏠", layout="wide")
 
 @st.cache_resource
-def load_model():
-    return joblib.load("model_house_price.pkl")
+def build_and_train_model():
+    df = pd.read_csv("train.csv")
+    df_clean = df.drop("Id", axis=1).copy()
+    df_clean = df_clean[~((df_clean["GrLivArea"] > 4000) & (df_clean["SalePrice"] < 300000))]
 
-data_model = load_model()
-pipeline = data_model["pipeline"]
-default_vals = data_model["default_values"]
-daftar_lokasi = data_model["neighborhoods"]
-metrics = data_model["metrics"]
+    X = df_clean.drop("SalePrice", axis=1)
+    y = np.log1p(df_clean["SalePrice"])
+
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    num_cols = X_train.select_dtypes(include=["int64", "float64"]).columns.tolist()
+    cat_cols = X_train.select_dtypes(include=["object"]).columns.tolist()
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("num", Pipeline([("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())]), num_cols),
+            ("cat", Pipeline([("imputer", SimpleImputer(strategy="constant", fill_value="Missing")), ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False))]), cat_cols),
+        ]
+    )
+
+    pipeline = Pipeline(
+        steps=[
+            ("preprocessor", preprocessor),
+            ("regressor", RandomForestRegressor(n_estimators=200, random_state=42, n_jobs=-1)),
+        ]
+    )
+    pipeline.fit(X_train, y_train)
+
+    y_actual_usd = np.expm1(y_test)
+    y_pred_usd = np.expm1(pipeline.predict(X_test))
+
+    metrics = {
+        "r2": float(r2_score(y_actual_usd, y_pred_usd)),
+        "rmse": float(np.sqrt(mean_squared_error(y_actual_usd, y_pred_usd))),
+        "mae": float(mean_absolute_error(y_actual_usd, y_pred_usd)),
+        "test_count": len(X_test),
+    }
+
+    default_vals = {
+        **{col: float(X_train[col].median()) for col in num_cols},
+        **{col: str(X_train[col].mode()[0]) for col in cat_cols},
+    }
+    neighborhoods = sorted(X_train["Neighborhood"].dropna().unique().tolist())
+    return pipeline, default_vals, neighborhoods, metrics
+
+pipeline, default_vals, daftar_lokasi, metrics = build_and_train_model()
 
 st.markdown(
     """
     <div style="background-color:#161b33; padding:20px; border-radius:12px; border:1px solid #2e365c; margin-bottom:20px;">
         <p style="color:#8da2fb; font-size:12px; font-weight:bold; margin:0;">CRISP-DM FASE 6: DEPLOYMENT STREAMLIT</p>
         <h2 style="color:white; margin:6px 0;">🏠 Sistem Cerdas Estimasi Harga Properti (Ames Housing)</h2>
-        <p style="color:#cbd5e1; font-size:14px; margin:0;">Model dilatih di Google Colab menggunakan dataset Kaggle <code>train.csv</code> (Random Forest Pipeline)</p>
+        <p style="color:#cbd5e1; font-size:14px; margin:0;">Model Random Forest Regression Pipeline — Dataset Kaggle <code>train.csv</code></p>
     </div>
     """,
-    unsafe_allow_html=True
+    unsafe_allow_html=True,
 )
 
 tab1, tab2, tab3 = st.tabs([
     "1. Testing Prediksi Individu (Real-Time)",
     "2. Batch Testing via Upload CSV",
-    "3. Ringkasan Evaluasi Model"
+    "3. Ringkasan Evaluasi Model",
 ])
 
 with tab1:
@@ -54,7 +98,7 @@ with tab1:
         payload.update({
             "OverallQual": in_qual, "GrLivArea": in_area, "TotalBsmtSF": in_bsmt,
             "LotArea": in_lot, "Neighborhood": in_neigh, "YearBuilt": in_year,
-            "GarageCars": in_garage, "FullBath": in_bath
+            "GarageCars": in_garage, "FullBath": in_bath,
         })
         pred_usd = np.expm1(pipeline.predict(pd.DataFrame([payload]))[0])
         batas_bawah = max(0, pred_usd - metrics["mae"])
@@ -77,7 +121,7 @@ with tab2:
         st.info("Silakan unggah file CSV dataset properti untuk melihat hasil prediksi massal.")
 
 with tab3:
-    st.subheader("Metrik Evaluasi Model (Hasil Pengujian di Google Colab)")
+    st.subheader("Metrik Evaluasi Model (20% Hold-Out Testing Set)")
     k1, k2, k3 = st.columns(3)
     k1.metric("R² Score (Testing)", f"{metrics['r2']:.4f}")
     k2.metric("RMSE (USD)", f"${metrics['rmse']:,.2f}")
